@@ -26,7 +26,14 @@ gh auth status >/dev/null 2>&1 || die "gh 未登录或 token 失效，请先运�
 
 BRANCH="${1:-$(git rev-parse --abbrev-ref HEAD)}"
 [ "$BRANCH" = "HEAD" ] && die "当前处于 detached HEAD，请显式传入分支名"
-log "目标分支: $BRANCH"
+
+# 本仓库有多个 remote (origin=fork, upstream)，gh 可能解析到 upstream 导致 404。
+# 显式从 origin 的 URL 推导 owner/repo，所有 gh 调用都带 --repo。
+REPO="${REPO:-$(git remote get-url origin \
+  | sed -E 's#^(https://github\.com/|git@github\.com:)##; s#\.git$##')}"
+[[ "$REPO" == */* ]] || die "无法从 origin 推导仓库名，请用 REPO=owner/repo 指定"
+
+log "仓库: $REPO   分支: $BRANCH"
 
 # ---------- 1. 推送 ----------
 if [ -n "$(git status --porcelain)" ]; then
@@ -50,32 +57,32 @@ fi
 
 # ---------- 2. 触发工作流 ----------
 # 记录触发前的最新 run id，用于识别新 run
-PREV_RUN=$(gh run list --workflow "$WORKFLOW" --limit 1 --json databaseId \
-             --jq '.[0].databaseId // 0')
+PREV_RUN=$(gh run list --repo "$REPO" --workflow "$WORKFLOW" --limit 1 \
+             --json databaseId --jq '.[0].databaseId // 0')
 
 log "触发工作流 $WORKFLOW (ref=$BRANCH) ..."
-gh workflow run "$WORKFLOW" --ref "$BRANCH"
+gh workflow run "$WORKFLOW" --repo "$REPO" --ref "$BRANCH"
 
 # ---------- 3. 等待新 run 出现 ----------
 log "等待 run 创建 ..."
 RUN_ID=""
 for _ in $(seq 1 30); do
   sleep 3
-  RUN_ID=$(gh run list --workflow "$WORKFLOW" --branch "$BRANCH" --limit 1 \
-             --json databaseId --jq '.[0].databaseId // empty')
+  RUN_ID=$(gh run list --repo "$REPO" --workflow "$WORKFLOW" --branch "$BRANCH" \
+             --limit 1 --json databaseId --jq '.[0].databaseId // empty')
   [ -n "$RUN_ID" ] && [ "$RUN_ID" != "$PREV_RUN" ] && break
   RUN_ID=""
 done
 [ -n "$RUN_ID" ] || die "超时: 未检测到新的 workflow run"
 
-RUN_URL=$(gh run view "$RUN_ID" --json url --jq .url)
+RUN_URL=$(gh run view "$RUN_ID" --repo "$REPO" --json url --jq .url)
 log "Run #$RUN_ID -> $RUN_URL"
 
 # ---------- 4. 轮询直到完成 ----------
 DEADLINE=$(( $(date +%s) + TIMEOUT_MIN * 60 ))
 while :; do
   read -r STATUS CONCLUSION < <(
-    gh run view "$RUN_ID" --json status,conclusion \
+    gh run view "$RUN_ID" --repo "$REPO" --json status,conclusion \
       --jq '"\(.status) \(.conclusion // "-")"'
   )
   log "状态: $STATUS / $CONCLUSION"
@@ -86,14 +93,14 @@ done
 
 if [ "$CONCLUSION" != "success" ]; then
   printf '\033[31m构建失败 (%s)\033[0m\n' "$CONCLUSION" >&2
-  gh run view "$RUN_ID" --log-failed 2>/dev/null | tail -60 >&2 || true
+  gh run view "$RUN_ID" --repo "$REPO" --log-failed 2>/dev/null | tail -60 >&2 || true
   die "详见: $RUN_URL"
 fi
 
 # ---------- 5. 下载 artifact ----------
 mkdir -p "$OUT_DIR"
 log "下载 artifact $ARTIFACT -> $OUT_DIR"
-gh run download "$RUN_ID" --name "$ARTIFACT" --dir "$OUT_DIR"
+gh run download "$RUN_ID" --repo "$REPO" --name "$ARTIFACT" --dir "$OUT_DIR"
 
 log "完成，产物:"
 find "$OUT_DIR" -name '*.msi' -newermt '-1 day' -print0 2>/dev/null \
