@@ -543,4 +543,57 @@ impl McpService {
             )))
         }
     }
+
+    /// 验证指定应用的 MCP 配置完整性
+    ///
+    /// 检查数据库中启用的服务器是否都正确同步到了应用的配置文件。
+    /// 返回：(数据库中启用的数量, 配置文件中实际存在的数量, 缺失的服务器ID列表)
+    pub fn verify_sync_integrity(
+        state: &AppState,
+        app: &AppType,
+    ) -> Result<(usize, usize, Vec<String>), AppError> {
+        let servers = Self::get_all_servers(state)?;
+        let enabled_ids: Vec<String> = servers
+            .values()
+            .filter(|s| s.apps.is_enabled_for(app))
+            .map(|s| s.id.clone())
+            .collect();
+
+        let db_count = enabled_ids.len();
+
+        // 对于 Codex，检查配置文件
+        if matches!(app, AppType::Codex) {
+            let config_path = crate::codex_config::get_codex_config_path();
+            if !config_path.exists() {
+                return Ok((db_count, 0, enabled_ids));
+            }
+
+            let content = std::fs::read_to_string(&config_path)
+                .map_err(|e| AppError::io(&config_path, e))?;
+
+            if let Ok(doc) = content.parse::<toml_edit::DocumentMut>() {
+                let mut found_count = 0;
+                let mut missing = Vec::new();
+
+                for id in &enabled_ids {
+                    let exists = doc
+                        .get("mcp_servers")
+                        .and_then(|item| item.as_table_like())
+                        .map(|tbl| tbl.contains_key(id.as_str()))
+                        .unwrap_or(false);
+
+                    if exists {
+                        found_count += 1;
+                    } else {
+                        missing.push(id.clone());
+                    }
+                }
+
+                return Ok((db_count, found_count, missing));
+            }
+        }
+
+        // 其他应用暂不支持验证
+        Ok((db_count, db_count, Vec::new()))
+    }
 }

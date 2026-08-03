@@ -100,7 +100,26 @@ pub fn reapply_current_codex_official_live(state: &AppState) -> Result<bool, App
     // live=新桶"的会话分裂——正是该回滚要防止的状态。MCP 投影可自愈
     // （下次切换 / 任一 MCP 启停操作都会重新投影）。
     if let Err(err) = McpService::sync_enabled_for_app(state, &AppType::Codex) {
-        log::warn!("统一会话开关重写 live 后重投影 Codex MCP 失败（将在下次同步时自愈）: {err}");
+        log::error!(
+            "统一会话开关重写 live 后重投影 Codex MCP 失败，配置文件中可能缺少 [mcp_servers] 表：{:?}",
+            err
+        );
+
+        // 记录诊断信息
+        match state.db.get_all_mcp_servers() {
+            Ok(servers) => {
+                let enabled_count = servers.values().filter(|s| s.apps.codex).count();
+                if enabled_count > 0 {
+                    log::error!(
+                        "数据库中有 {} 个 Codex MCP 服务器应该被同步但失败了",
+                        enabled_count
+                    );
+                }
+            }
+            Err(db_err) => {
+                log::error!("无法读取数据库中的 MCP 服务器以诊断失败原因: {}", db_err);
+            }
+        }
     }
     Ok(true)
 }
@@ -2814,9 +2833,26 @@ impl ProviderService {
                 // 成功；投影失败降级为警告，避免制造"保存失败"假象（MCP
                 // 投影可自愈：下次切换 / 任一 MCP 启停都会重新投影）。
                 if let Err(err) = McpService::sync_enabled_for_app(state, &app_type) {
-                    log::warn!(
-                        "保存供应商后重投影 {app_type:?} MCP 失败（将在下次同步时自愈）: {err}"
+                    log::error!(
+                        "保存 {} 供应商后 MCP 重投影失败，配置文件中可能缺少 MCP 配置：{:?}",
+                        app_type.as_str(),
+                        err
                     );
+
+                    // 记录诊断信息
+                    if let Ok(servers) = state.db.get_all_mcp_servers() {
+                        let enabled_count = servers
+                            .values()
+                            .filter(|s| s.apps.is_enabled_for(&app_type))
+                            .count();
+                        if enabled_count > 0 {
+                            log::error!(
+                                "数据库中有 {} 个 {} MCP 服务器应该被同步但失败了",
+                                enabled_count,
+                                app_type.as_str()
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3231,7 +3267,49 @@ impl ProviderService {
         // 投影失败上抛会让前端报"切换失败"制造分裂假象，故降级为警告
         // （MCP 投影可自愈：下次切换 / 任一 MCP 启停都会重新投影）。
         if let Err(err) = McpService::sync_enabled_for_app(state, &app_type) {
-            log::warn!("切换供应商后重投影 {app_type:?} MCP 失败（将在下次同步时自愈）: {err}");
+            log::error!(
+                "切换 {} 供应商后 MCP 重投影失败，配置文件中可能缺少 [mcp_servers] 表：{:?}",
+                app_type.as_str(),
+                err
+            );
+
+            // 记录诊断信息
+            match state.db.get_all_mcp_servers() {
+                Ok(servers) => {
+                    let enabled_count = servers
+                        .values()
+                        .filter(|s| s.apps.is_enabled_for(&app_type))
+                        .count();
+                    if enabled_count > 0 {
+                        log::error!(
+                            "数据库中有 {} 个 {} MCP 服务器应该被同步但失败了",
+                            enabled_count,
+                            app_type.as_str()
+                        );
+                        // 列出失败的服务器 ID
+                        let failed_ids: Vec<&String> = servers
+                            .values()
+                            .filter(|s| s.apps.is_enabled_for(&app_type))
+                            .map(|s| &s.id)
+                            .collect();
+                        log::error!("失败的 MCP 服务器 ID: {:?}", failed_ids);
+                    }
+                }
+                Err(db_err) => {
+                    log::error!(
+                        "无法读取数据库中的 MCP 服务器以诊断失败原因: {}",
+                        db_err
+                    );
+                }
+            }
+
+            // 提示用户可以手动恢复
+            log::info!(
+                "可以通过以下方式恢复 MCP 配置：\n\
+                 1. 打开 CC Switch 的 MCP 管理界面\n\
+                 2. 点击'从所有应用导入'按钮\n\
+                 3. 或者手动切换到其他 provider 再切换回来"
+            );
         }
 
         Ok(result)

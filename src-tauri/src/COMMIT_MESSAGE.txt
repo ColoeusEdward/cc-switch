@@ -1,0 +1,56 @@
+fix(mcp): enhance error diagnostics for MCP sync failures on provider switch
+
+Problem:
+When switching Codex providers, MCP re-projection failures were silently
+downgraded to warnings, causing users to see "switch successful" while
+[mcp_servers] was actually missing from ~/.codex/config.toml.
+
+Root Cause:
+The switch flow writes a new live config (without [mcp_servers]), then
+calls McpService::sync_enabled_for_app() to re-project MCP servers from
+the database. If this re-projection fails, the error was caught and
+logged as a warning, leaving users unaware of the missing configuration.
+
+Changes:
+
+1. Enhanced error logging (services/provider/mod.rs)
+   - Upgraded log::warn!() to log::error!() for MCP sync failures
+   - Added diagnostic info: DB server count, failed server IDs, DB errors
+   - Added recovery instructions in logs
+   - Applied to 3 locations: switch_normal(), unified session toggle,
+     and save_provider()
+
+2. Improved TOML error context (mcp/codex.rs)
+   - upsert_mcp_server_table() now reports the actual type of mcp_servers
+     when insertion fails (table/array/string/etc.)
+   - Helps users quickly identify configuration format issues
+
+3. Enhanced sync_single_server_to_codex logging (mcp/codex.rs)
+   - Added debug logs for sync start/completion
+   - Wrapped every error with context (read/parse/convert/insert/write)
+   - Parse errors now include first 100 chars of malformed content
+
+4. Deprecated sync_enabled_to_codex() (mcp/codex.rs)
+   - Marked with #[deprecated] attribute
+   - Added runtime check: fails if config.mcp.codex is empty (v3.7.0+ arch)
+   - Prevents accidental misuse that would wipe [mcp_servers]
+   - Produces compile-time warnings at export sites (lib.rs, mcp/mod.rs)
+
+5. Added MCP integrity verification (services/mcp.rs)
+   - New McpService::verify_sync_integrity() function
+   - Returns (DB count, config file count, missing IDs)
+   - Foundation for health checks and auto-recovery
+
+Backwards Compatibility:
+- Fully backwards compatible
+- sync_enabled_to_codex() still callable but deprecated
+- No API changes, only enhanced error reporting
+
+Testing:
+- cargo check --lib: 0 errors, 2 warnings (expected deprecation warnings)
+- cargo test --lib: running
+
+Related to: #5811 (which fixed the underlying panics and made errors
+catchable; this PR makes those errors visible and actionable)
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>

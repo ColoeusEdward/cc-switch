@@ -277,20 +277,53 @@ pub fn import_from_codex(config: &mut MultiAppConfig) -> Result<usize, AppError>
 
 /// 将 config.json 中 Codex 的 enabled==true 项以 TOML 形式写入 ~/.codex/config.toml
 ///
+/// ⚠️ 已废弃：此函数使用旧的 config.mcp.codex 结构（在 v3.7.0+ 中已废弃）
+///
+/// 在新架构中，MCP 配置存储在数据库的统一表中，而不是 MultiAppConfig.mcp.codex。
+/// 此函数从 config.mcp.codex 读取数据，但该结构在新架构中始终为空，
+/// 因此调用此函数会清空配置文件中的 [mcp_servers] 表。
+///
+/// 请使用 `McpService::sync_enabled_for_app(&state, &AppType::Codex)` 代替。
+///
 /// 格式策略：
 /// - 唯一正确格式：[mcp_servers] 顶层表（Codex 官方标准）
 /// - 自动清理错误格式：[mcp.servers]（如果存在）
 /// - 读取现有 config.toml；若语法无效则报错，不尝试覆盖
 /// - 仅更新 `mcp_servers` 表，保留其它键
 /// - 仅写入启用项；无启用项时清理 mcp_servers 表
+#[deprecated(
+    since = "3.7.0",
+    note = "使用 McpService::sync_enabled_for_app() 代替。此函数从已废弃的 config.mcp.codex 读取数据。"
+)]
 pub fn sync_enabled_to_codex(config: &MultiAppConfig) -> Result<(), AppError> {
     if !should_sync_codex_mcp() {
         return Ok(());
     }
+
+    // 检测是否在新架构下被错误调用
+    if config.mcp.codex.servers.is_empty() {
+        log::error!(
+            "sync_enabled_to_codex() 在 v3.7.0+ 架构下被调用，但 config.mcp.codex 为空。\n\
+             这会导致清空配置文件中的 [mcp_servers] 表！\n\
+             请使用 McpService::sync_enabled_for_app() 代替。"
+        );
+
+        return Err(AppError::Message(
+            "sync_enabled_to_codex() 已废弃且不兼容 v3.7.0+ 架构。\
+             请使用 McpService::sync_enabled_for_app() 代替。"
+                .to_string(),
+        ));
+    }
+
     use toml_edit::{Item, Table};
 
     // 1) 收集启用项（Codex 维度）
     let enabled = collect_enabled_servers(&config.mcp.codex);
+
+    log::warn!(
+        "sync_enabled_to_codex() 已废弃。找到 {} 个启用的服务器（从旧结构读取）。",
+        enabled.len()
+    );
 
     // 2) 读取现有 config.toml 文本；保持无效 TOML 的错误返回（不覆盖文件）
     let base_text = crate::codex_config::read_and_validate_codex_config_text()?;
@@ -371,10 +404,43 @@ fn upsert_mcp_server_table(
         }
         doc["mcp_servers"] = toml_edit::table();
     }
+
+    // 在获取可变引用之前先诊断类型
+    let current_type_for_error = doc.get("mcp_servers").map(|item| {
+        if item.is_table() {
+            "table"
+        } else if item.is_inline_table() {
+            "inline_table"
+        } else if item.is_array() {
+            "array"
+        } else if item.is_str() {
+            "string"
+        } else if item.is_integer() {
+            "integer"
+        } else if item.is_float() {
+            "float"
+        } else if item.is_bool() {
+            "bool"
+        } else if item.is_none() {
+            "none"
+        } else {
+            "unknown"
+        }
+    }).unwrap_or("missing");
+
+    // 详细的错误诊断
     let servers = doc
         .get_mut("mcp_servers")
         .and_then(toml_edit::Item::as_table_like_mut)
-        .ok_or_else(|| AppError::McpValidation("config.toml 的 mcp_servers 不是表".to_string()))?;
+        .ok_or_else(|| {
+            AppError::McpValidation(format!(
+                "无法获取 mcp_servers 表用于插入服务器 '{}'。\n\
+                 当前 mcp_servers 的类型: {}\n\
+                 这可能是因为配置文件格式错误或被外部程序修改。",
+                id, current_type_for_error
+            ))
+        })?;
+
     servers.insert(id, toml_edit::Item::Table(table));
     Ok(())
 }
@@ -425,18 +491,31 @@ pub fn sync_single_server_to_codex(
         return Ok(());
     }
 
+    log::debug!("开始同步 MCP 服务器 '{}' 到 Codex", id);
+
     // 读取现有的 config.toml
     let config_path = crate::codex_config::get_codex_config_path();
 
     let mut doc = if config_path.exists() {
-        let content =
-            std::fs::read_to_string(&config_path).map_err(|e| AppError::io(&config_path, e))?;
+        let content = std::fs::read_to_string(&config_path).map_err(|e| {
+            log::error!("无法读取 Codex config.toml: {}", e);
+            AppError::io(&config_path, e)
+        })?;
         // 解析失败必须报错而不是用空文档顶替：写回空文档会把用户
         // config.toml 里的其它段落（model/model_providers/注释等）整体清空
-        content
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| AppError::McpValidation(format!("解析 config.toml 失败: {e}")))?
+        content.parse::<toml_edit::DocumentMut>().map_err(|e| {
+            log::error!(
+                "解析 Codex config.toml 失败: {}，文件内容前100字符: {:?}",
+                e,
+                content.chars().take(100).collect::<String>()
+            );
+            AppError::McpValidation(format!(
+                "解析 config.toml 失败: {}。请检查文件格式是否正确。",
+                e
+            ))
+        })?
     } else {
+        log::debug!("config.toml 不存在，将创建新文件");
         toml_edit::DocumentMut::new()
     };
 
@@ -451,12 +530,24 @@ pub fn sync_single_server_to_codex(
     }
 
     // 将 JSON 服务器规范转换为 TOML 表
-    let toml_table = json_server_to_toml_table(server_spec)?;
-    upsert_mcp_server_table(&mut doc, id, toml_table)?;
+    let toml_table = json_server_to_toml_table(server_spec).map_err(|e| {
+        log::error!("无法将 MCP 服务器 '{}' 转换为 TOML 格式: {}", id, e);
+        e
+    })?;
+
+    upsert_mcp_server_table(&mut doc, id, toml_table).map_err(|e| {
+        log::error!("无法插入 MCP 服务器 '{}' 到 config.toml: {}", id, e);
+        e
+    })?;
 
     // 写回文件
     let new_text = doc.to_string();
-    crate::config::write_text_file(&config_path, &new_text)?;
+    crate::config::write_text_file(&config_path, &new_text).map_err(|e| {
+        log::error!("无法写入 Codex config.toml: {}", e);
+        e
+    })?;
+
+    log::debug!("成功同步 MCP 服务器 '{}' 到 Codex", id);
 
     Ok(())
 }
